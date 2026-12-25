@@ -40,6 +40,13 @@ module URI
 
     URI_PARSER = URI::RFC3986_Parser.new # :nodoc:
 
+    SAFE_HOST_RE = /\A[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\z/
+    SAFE_MODEL_NAME_RE = /\A[A-Za-z0-9_.:-]+\z/
+    SAFE_MODEL_ID_RE = /\A[A-Za-z0-9_.-]+\z/
+    SAFE_PATH_RE = /\A\/[A-Za-z0-9_.:-]+\/[A-Za-z0-9_.-]+\z/
+    BUILD_HASH_KEYS = { app: true, model_name: true, model_id: true, params: true }.freeze
+    private_constant :SAFE_HOST_RE, :SAFE_MODEL_NAME_RE, :SAFE_MODEL_ID_RE, :SAFE_PATH_RE, :BUILD_HASH_KEYS
+
     class << self
       # Validates +app+'s as URI hostnames containing only alphanumeric characters,
       # hyphens and dashes. An ArgumentError is raised if +app+ is invalid.
@@ -67,6 +74,18 @@ module URI
       #   URI.parse('gid://bcx')       # => URI::GID instance
       #   URI::GID.parse('gid://bcx/') # => raises URI::InvalidComponentError
       def parse(uri)
+        if uri.is_a?(String) && uri.ascii_only? && uri.start_with?("gid://") &&
+            !uri.include?("?") && !uri.include?("#")
+          slash = uri.index("/", 6)
+          if slash && slash > 6
+            host = uri.byteslice(6, slash - 6)
+            path = uri.byteslice(slash, uri.bytesize - slash)
+            if SAFE_HOST_RE.match?(host) && SAFE_PATH_RE.match?(path)
+              return new("gid", nil, host, nil, nil, path, nil, nil, nil, URI_PARSER, false)
+            end
+          end
+        end
+
         generic_components = URI.split(uri) << URI_PARSER << true # RFC3986 parser, true arg_check
         new(*generic_components)
       end
@@ -75,7 +94,7 @@ module URI
       #
       #   URI::GID.create('bcx', Person.find(5), database: 'superhumans')
       def create(app, model, params = nil)
-        build app: app, model_name: model_name_for(model.class), model_id: model.id, params: params
+        build_from_components(app, model_name_for(model.class), model.id, params)
       end
 
       # Subclasses keep their class name, since their +polymorphic_name+ is the base class's.
@@ -100,10 +119,15 @@ module URI
       #
       #   URI::GID.build(['bcx', 'Person', '1', key: 'value'])
       def build(args)
+        if args.is_a?(Hash) && valid_build_hash?(args)
+          return build_from_components(args[:app], args[:model_name], args[:model_id], args[:params])
+        elsif args.is_a?(Array) && args.size == COMPONENT.size - 1
+          return build_from_components(args[0], args[1], args[2], args[3])
+        end
+
         parts = Util.make_components_hash(self, args)
         parts[:host] = parts[:app]
-        model_id_segment = Array(parts[:model_id]).map { |p| CGI.escape(p.to_s) }.join(COMPOSITE_MODEL_ID_DELIMITER)
-        parts[:path] = "/#{parts[:model_name]}/#{model_id_segment}"
+        parts[:path] = "/#{parts[:model_name]}/#{encode_model_id(parts[:model_id])}"
 
         if parts[:params] && !parts[:params].empty?
           parts[:query] = URI.encode_www_form(parts[:params])
@@ -113,6 +137,53 @@ module URI
       end
 
       private
+        def valid_build_hash?(hash)
+          hash.each_key { |k| return false unless BUILD_HASH_KEYS.key?(k) }
+          true
+        end
+
+        def build_from_components(app, model_name, model_id, params)
+          model_id_segment = encode_model_id(model_id)
+          path = "/#{model_name}/#{model_id_segment}"
+          query = URI.encode_www_form(params) if params && !params.empty?
+
+          if app.is_a?(String) && app.ascii_only? && SAFE_HOST_RE.match?(app) &&
+              model_name.is_a?(String) && model_name.ascii_only? && SAFE_MODEL_NAME_RE.match?(model_name) &&
+              !model_id_segment.empty? && model_id_segment.ascii_only? && SAFE_MODEL_ID_RE.match?(model_id_segment)
+            host = app.frozen? ? app : app.dup
+            new("gid", nil, host, nil, nil, path, nil, query, nil, URI::DEFAULT_PARSER, false)
+          else
+            host = app.is_a?(String) && !app.frozen? ? app.dup : app
+            new("gid", nil, host, nil, nil, path, nil, query, nil, URI::DEFAULT_PARSER, true)
+          end
+        end
+
+        def encode_model_id(model_id)
+          case model_id
+          when Integer
+            model_id.to_s
+          when String
+            model_id.ascii_only? && SAFE_MODEL_ID_RE.match?(model_id) ? model_id : CGI.escape(model_id)
+          when Array
+            model_id.map { |p| encode_model_id_part(p) }.join(COMPOSITE_MODEL_ID_DELIMITER)
+          when nil
+            ""
+          else
+            Array(model_id).map { |p| encode_model_id_part(p) }.join(COMPOSITE_MODEL_ID_DELIMITER)
+          end
+        end
+
+        def encode_model_id_part(part)
+          return part.to_s if part.is_a?(Integer)
+
+          str = part.to_s
+          if str.ascii_only? && SAFE_MODEL_ID_RE.match?(str)
+            str
+          else
+            CGI.escape(str)
+          end
+        end
+
         def base_class?(model_class)
           !model_class.respond_to?(:base_class) || model_class.base_class == model_class
         end
@@ -120,7 +191,7 @@ module URI
 
     def to_s
       # Implement #to_s to avoid no implicit conversion of nil into string when path is nil
-      "gid://#{app}#{path}#{'?' + query if query}"
+      query ? "gid://#{app}#{path}?#{query}" : "gid://#{app}#{path}"
     end
 
     def deconstruct_keys(_keys)
@@ -171,22 +242,43 @@ module URI
       end
 
       def set_model_components(path, validate = false)
-        _, model_name, model_id = path.split('/', 3)
+        if path.start_with?("/")
+          slash = path.index("/", 1)
+          if slash
+            model_name = path[1, slash - 1]
+            model_id = path[slash + 1, path.length - slash - 1]
+          else
+            model_name = path[1, path.length - 1]
+            model_id = nil
+          end
+        else
+          _, model_name, model_id = path.split('/', 3)
+        end
 
         validate_component(model_name) && validate_model_id_section(model_id, model_name) if validate
         @model_name = model_name
 
         if model_id
-          model_id_parts = model_id
-            .split(COMPOSITE_MODEL_ID_DELIMITER, COMPOSITE_MODEL_ID_MAX_SIZE)
-            .reject(&:blank?)
+          if !model_id.include?(COMPOSITE_MODEL_ID_DELIMITER)
+            if model_id.blank?
+              @model_id = []
+            elsif model_id.include?("%") || model_id.include?("+")
+              @model_id = CGI.unescape(model_id)
+            else
+              @model_id = model_id
+            end
+          else
+            model_id_parts = model_id
+              .split(COMPOSITE_MODEL_ID_DELIMITER, COMPOSITE_MODEL_ID_MAX_SIZE)
+              .reject(&:blank?)
 
-          model_id_parts.map! do |id|
-            validate_model_id(id)
-            CGI.unescape(id)
+            model_id_parts.map! do |id|
+              validate_model_id(id)
+              (id.include?("%") || id.include?("+")) ? CGI.unescape(id) : id
+            end
+
+            @model_id = model_id_parts.length == 1 ? model_id_parts.first : model_id_parts
           end
-
-          @model_id = model_id_parts.length == 1 ? model_id_parts.first : model_id_parts
         end
       end
 
@@ -212,7 +304,11 @@ module URI
       end
 
       def parse_query_params(query)
-        Hash[URI.decode_www_form(query)].with_indifferent_access if query
+        return unless query
+
+        params = ActiveSupport::HashWithIndifferentAccess.new
+        URI.decode_www_form(query).each { |k, v| params[k] = v }
+        params
       end
   end
 

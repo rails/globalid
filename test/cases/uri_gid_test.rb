@@ -78,6 +78,28 @@ class URI::GIDTest <  ActiveSupport::TestCase
     assert_equal @gid, URI::GID.parse(@gid_string)
     assert_not_equal @gid, URI::GID.parse('gid://bcxxx/Persona/1')
   end
+
+  test 'parse rejects whitespace, newline, and invalid bytes' do
+    assert_raise(URI::InvalidURIError) { URI::GID.parse("gid://bcx/Person/5\n") }
+    assert_raise(URI::InvalidURIError) { URI::GID.parse("gid://bcx/Person/5 6") }
+    assert_raise(URI::InvalidURIError) { URI::GID.parse((+"gid://bcx/Person/\xFF").force_encoding("UTF-8")) }
+  end
+
+  test 'build duplicates mutable app string' do
+    app = +"bcx"
+    gid = URI::GID.build(app: app, model_name: "Person", model_id: 5)
+    app << "-mutated"
+    assert_equal "bcx", gid.app
+    assert_equal "gid://bcx/Person/5", gid.to_s
+  end
+
+  test 'parse handles namespaced models and uuid ids' do
+    gid = URI::GID.parse("gid://foo-bar/Employee::Manager/550e8400-e29b-41d4-a716-446655440000")
+    assert_equal "foo-bar", gid.app
+    assert_equal "Employee::Manager", gid.model_name
+    assert_equal "550e8400-e29b-41d4-a716-446655440000", gid.model_id
+    assert_equal "gid://foo-bar/Employee::Manager/550e8400-e29b-41d4-a716-446655440000", gid.to_s
+  end
 end
 
 class URI::GIDPolymorphicNameTest < ActiveSupport::TestCase
